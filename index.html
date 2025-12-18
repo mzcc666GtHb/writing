@@ -1,0 +1,396 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+  <title>Face Landmarker 姿态与表情检测</title>
+  <style>
+    html, body {
+      height: 100%;
+      margin: 0;
+      background: #0b1021;
+      color: #fff;
+      font-family: system-ui, -apple-system, Segoe UI, Roboto, Helvetica, Arial, "Microsoft YaHei", sans-serif;
+      user-select: none;
+      overflow: hidden;
+    }
+    #app {
+      position: relative;
+      width: 100vw;
+      height: 100vh;
+      display: grid;
+      place-items: center;
+    }
+    #canvas {
+      width: 100vw;
+      height: 100vh;
+    }
+    #webcam {
+      position: absolute;
+      left: -9999px;
+      top: -9999px;
+      opacity: 0;
+    }
+    #hud {
+      position: absolute;
+      top: 12px;
+      left: 12px;
+      display: flex;
+      gap: 12px;
+      align-items: center;
+      z-index: 10;
+      background: rgba(0,0,0,0.3);
+      border: 1px solid rgba(255,255,255,0.12);
+      border-radius: 12px;
+      padding: 8px 12px;
+      backdrop-filter: blur(6px);
+    }
+    #hud .pill {
+      padding: 6px 10px;
+      border-radius: 999px;
+      background: rgba(255,255,255,0.08);
+      border: 1px solid rgba(255,255,255,0.12);
+      font-weight: 600;
+    }
+    #restart {
+      padding: 8px 12px;
+      border-radius: 8px;
+      background: #2463eb;
+      color: #fff;
+      border: none;
+      font-weight: 600;
+      cursor: pointer;
+    }
+    #restart[disabled] {
+      opacity: .6;
+      cursor: not-allowed;
+    }
+    #tips {
+      position: absolute;
+      bottom: 14px;
+      left: 50%;
+      transform: translateX(-50%);
+      z-index: 10;
+      background: rgba(0,0,0,0.35);
+      border: 1px solid rgba(255,255,255,0.12);
+      border-radius: 12px;
+      padding: 10px 14px;
+      font-size: 14px;
+      text-align: center;
+    }
+  </style>
+</head>
+<body>
+  <div id="app">
+    <div id="hud">
+      <div id="status" class="pill">状态: 待检测</div>
+      <select id="cameraSelect" class="pill"></select>
+      <button id="retry" class="pill">重试摄像头</button>
+    </div>
+    <div id="tips">允许摄像头；左右扭头/低头/探头/张嘴检测中</div>
+    <video id="webcam" autoplay playsinline></video>
+    <canvas id="canvas"></canvas>
+  </div>
+  <script type="module">
+    const vision = await import('https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.1');
+    const { FaceLandmarker, FilesetResolver } = vision;
+
+    const video = document.getElementById('webcam');
+    const canvas = document.getElementById('canvas');
+    const ctx = canvas.getContext('2d', { alpha: false });
+    const statusEl = document.getElementById('status');
+    const tipsEl = document.getElementById('tips');
+    const cameraSelect = document.getElementById('cameraSelect');
+    const retryBtn = document.getElementById('retry');
+
+    let faceLandmarker;
+    let running = false;
+    let lastMsg = '待检测';
+    let emaYaw = 0;
+    let emaPitch = 0;
+    let emaForward = 0;
+    let emaMouth = 0;
+    const smooth = 0.15;
+    const yawThreshold = 0.015;
+    const pitchThreshold = 0.02;
+    const forwardThreshold = 0.02;
+    const mouthThreshold = 0.55;
+    let meshEdges = null;
+    let edgeUpdateCounter = 0;
+    const edgeUpdateEvery = 10;
+    const meshNeighborK = 4;
+
+    function setCanvasSize() {
+      const dpr = Math.max(1, Math.min(2, window.devicePixelRatio || 1));
+      canvas.width = Math.floor(window.innerWidth * dpr);
+      canvas.height = Math.floor(window.innerHeight * dpr);
+      canvas.style.width = '100vw';
+      canvas.style.height = '100vh';
+      ctx.imageSmoothingEnabled = true;
+    }
+
+    function getBlendScore(blend, names) {
+      if (!blend) return 0;
+      for (const name of names) {
+        const cat = blend.categories.find(c => c.categoryName === name);
+        if (cat) return cat.score;
+      }
+      return 0;
+    }
+
+    function stopStream() {
+      const s = video.srcObject;
+      if (s && s.getTracks) {
+        s.getTracks().forEach(t => t.stop());
+      }
+      video.srcObject = null;
+    }
+
+    async function enumerateCameras() {
+      const devices = await navigator.mediaDevices.enumerateDevices();
+      const cams = devices.filter(d => d.kind === 'videoinput');
+      cameraSelect.innerHTML = '';
+      cams.forEach((d, i) => {
+        const opt = document.createElement('option');
+        opt.value = d.deviceId;
+        opt.textContent = d.label || ('摄像头 ' + (i + 1));
+        cameraSelect.appendChild(opt);
+      });
+      return cams;
+    }
+
+    function humanizeGUMError(err) {
+      const s = String(err && err.name ? err.name : err);
+      if (s.includes('NotReadableError')) {
+        return '摄像头被占用或被系统隐私设置阻止，请关闭其他使用摄像头的应用（如 Teams/Zoom/系统相机/浏览器其他标签页），并在 Windows 设置 → 隐私和安全 → 摄像头 中允许应用访问。然后点击“重试摄像头”。';
+      }
+      if (s.includes('NotAllowedError')) {
+        return '未授予摄像头权限，请在浏览器地址栏的摄像头图标处允许访问后重试。';
+      }
+      if (s.includes('NotFoundError')) {
+        return '未检测到摄像头设备，请检查设备连接或驱动安装。';
+      }
+      if (s.includes('OverconstrainedError')) {
+        return '当前摄像头不支持所需分辨率，已回退到默认设置，请重试。';
+      }
+      return '摄像头初始化失败：' + String(err);
+    }
+
+    async function setupCamera(preferredDeviceId) {
+      try {
+        stopStream();
+        const base = preferredDeviceId
+          ? { deviceId: { exact: preferredDeviceId } }
+          : { facingMode: 'user' };
+        const constraints = {
+          video: Object.assign(base, {
+            width: { ideal: 1280 },
+            height: { ideal: 720 }
+          }),
+          audio: false
+        };
+        const stream = await navigator.mediaDevices.getUserMedia(constraints);
+        video.srcObject = stream;
+        video.muted = true;
+        await video.play();
+        video.style.transform = 'scaleX(-1)';
+        tipsEl.textContent = '左右扭头/低头/探头/张嘴检测中';
+        return true;
+      } catch (err) {
+        tipsEl.textContent = humanizeGUMError(err);
+        return false;
+      }
+    }
+
+    async function init() {
+      setCanvasSize();
+      window.addEventListener('resize', setCanvasSize);
+      try {
+        if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
+          tipsEl.textContent = '当前环境不支持摄像头，请使用现代浏览器并通过 HTTPS/localhost 访问';
+          return;
+        }
+        const resolver = await FilesetResolver.forVisionTasks('https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.1/wasm');
+        faceLandmarker = await FaceLandmarker.createFromOptions(resolver, {
+          baseOptions: {
+            modelAssetPath: 'https://storage.googleapis.com/mediapipe-models/face_landmarker/face_landmarker/float16/1/face_landmarker.task',
+            delegate: 'GPU'
+          },
+          runningMode: 'VIDEO',
+          outputFaceBlendshapes: true,
+          numFaces: 1
+        });
+        const cams = await enumerateCameras();
+        const ok = await setupCamera(cameraSelect.value || (cams[0] && cams[0].deviceId));
+        if (ok) {
+          running = true;
+          requestAnimationFrame(loop);
+        }
+        navigator.mediaDevices.addEventListener?.('devicechange', async () => {
+          await enumerateCameras();
+        });
+        cameraSelect.addEventListener('change', async () => {
+          const ok2 = await setupCamera(cameraSelect.value);
+          if (ok2 && !running) {
+            running = true;
+            requestAnimationFrame(loop);
+          }
+        });
+        retryBtn.addEventListener('click', async () => {
+          const ok3 = await setupCamera(cameraSelect.value);
+          if (ok3 && !running) {
+            running = true;
+            requestAnimationFrame(loop);
+          }
+        });
+      } catch (err) {
+        tipsEl.textContent = '初始化失败：' + String(err);
+      }
+    }
+
+    function drawScene(baseResult) {
+      ctx.save();
+      ctx.clearRect(0, 0, canvas.width, canvas.height);
+      ctx.translate(canvas.width, 0);
+      ctx.scale(-1, 1);
+      if (video.videoWidth && video.videoHeight) {
+        const vw = video.videoWidth;
+        const vh = video.videoHeight;
+        const scale = Math.max(canvas.width / vw, canvas.height / vh);
+        const dw = Math.floor(vw * scale);
+        const dh = Math.floor(vh * scale);
+        const dx = Math.floor((canvas.width - dw) / 2);
+        const dy = Math.floor((canvas.height - dh) / 2);
+        ctx.drawImage(video, dx, dy, dw, dh);
+      }
+
+      if (baseResult?.faceLandmarks?.length) {
+        const lms = baseResult.faceLandmarks[0];
+        let tip = null;
+        for (let i = 0; i < lms.length; i++) {
+          const lm = lms[i];
+          if (!tip || lm.z < tip.z) tip = lm;
+        }
+        const zsAll = lms.map(p => p.z).slice().sort((a,b)=>a-b);
+        const zMed = zsAll[Math.floor(zsAll.length/2)] ?? 0;
+        const forward = (zMed - (tip?.z ?? 0));
+        emaForward = emaForward * (1 - smooth) + forward * smooth;
+        const mouthScore = getBlendScore(baseResult?.faceBlendshapes?.[0], ['mouthOpen', 'jawOpen']);
+        emaMouth = emaMouth * (1 - smooth) + mouthScore * smooth;
+        const xs = lms.map(p => p.x).slice().sort((a,b)=>a-b);
+        const ys = lms.map(p => p.y).slice().sort((a,b)=>a-b);
+        const xL = xs[Math.floor(xs.length * 0.15)];
+        const xR = xs[Math.floor(xs.length * 0.85)];
+        const yT = ys[Math.floor(ys.length * 0.15)];
+        const yB = ys[Math.floor(ys.length * 0.85)];
+        const leftSet = lms.filter(p => p.x <= xL);
+        const rightSet = lms.filter(p => p.x >= xR);
+        const topSet = lms.filter(p => p.y <= yT);
+        const bottomSet = lms.filter(p => p.y >= yB);
+        const avg = arr => arr.length ? arr.reduce((s,p)=>s+p.z,0)/arr.length : 0;
+        const zL = avg(leftSet);
+        const zR = avg(rightSet);
+        const zT = avg(topSet);
+        const zB = avg(bottomSet);
+        let yaw = (zR - zL);
+        let pitch = (zT - zB);
+        emaYaw = emaYaw * (1 - smooth) + yaw * smooth;
+        emaPitch = emaPitch * (1 - smooth) + pitch * smooth;
+
+        const msgs = [];
+        if (Math.abs(emaYaw) >= yawThreshold) msgs.push(emaYaw > 0 ? '向左' : '向右');
+        if (emaPitch >= pitchThreshold) msgs.push('抬头');
+        if (emaPitch <= -pitchThreshold) msgs.push('低头');
+        if (emaForward >= forwardThreshold) msgs.push('探头');
+        if (emaMouth >= mouthThreshold) msgs.push('张嘴');
+        if (!msgs.length) msgs.push('正面');
+        const msgStr = msgs.join(' | ');
+        if (msgStr !== lastMsg) {
+          tipsEl.textContent = '检测结果：' + msgStr;
+          statusEl.textContent = '状态: ' + msgStr;
+          lastMsg = msgStr;
+        }
+
+        if (tip) {
+          const nx = tip.x * canvas.width;
+          const ny = tip.y * canvas.height;
+          ctx.fillStyle = '#00ffff';
+          ctx.beginPath();
+          ctx.arc(nx, ny, 6, 0, Math.PI * 2);
+          ctx.fill();
+        }
+
+        if (lms && lms.length) {
+          if (!meshEdges || edgeUpdateCounter <= 0) {
+            meshEdges = (function computeMeshEdges(arr, k) {
+              const n = arr.length;
+              const pts = new Array(n);
+              for (let i = 0; i < n; i++) {
+                const p = arr[i];
+                pts[i] = [p.x * canvas.width, p.y * canvas.height];
+              }
+              const set = new Set();
+              for (let i = 0; i < n; i++) {
+                const [xi, yi] = pts[i];
+                const dists = [];
+                for (let j = 0; j < n; j++) {
+                  if (j === i) continue;
+                  const [xj, yj] = pts[j];
+                  const dx = xi - xj;
+                  const dy = yi - yj;
+                  const d2 = dx * dx + dy * dy;
+                  dists.push([d2, j]);
+                }
+                dists.sort((a, b) => a[0] - b[0]);
+                const kk = Math.min(k, dists.length);
+                for (let t = 0; t < kk; t++) {
+                  const j = dists[t][1];
+                  const a = i < j ? i : j;
+                  const b = i < j ? j : i;
+                  set.add(a + '-' + b);
+                }
+              }
+              return Array.from(set).map(s => {
+                const parts = s.split('-');
+                return [parseInt(parts[0], 10), parseInt(parts[1], 10)];
+              });
+            })(lms, meshNeighborK);
+            edgeUpdateCounter = edgeUpdateEvery;
+          } else {
+            edgeUpdateCounter--;
+          }
+          ctx.strokeStyle = 'rgba(0,255,255,0.28)';
+          ctx.lineWidth = 1;
+          ctx.beginPath();
+          for (let i = 0; i < meshEdges.length; i++) {
+            const [a, b] = meshEdges[i];
+            const pa = lms[a], pb = lms[b];
+            const ax = pa.x * canvas.width;
+            const ay = pa.y * canvas.height;
+            const bx = pb.x * canvas.width;
+            const by = pb.y * canvas.height;
+            ctx.moveTo(ax, ay);
+            ctx.lineTo(bx, by);
+          }
+          ctx.stroke();
+        }
+      }
+
+      ctx.restore();
+    }
+
+    function loop() {
+      if (!running) return;
+      const now = performance.now();
+      let result = null;
+      if (faceLandmarker && video.readyState >= 2) {
+        result = faceLandmarker.detectForVideo(video, now);
+      }
+      drawScene(result);
+      requestAnimationFrame(loop);
+    }
+
+    init();
+  </script>
+</body>
+</html>
